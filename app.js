@@ -11,7 +11,7 @@ const app = express();
 app.use(express.json());
 
 app.get("/users", (req, res) => {
-  db.query("SELECT * FROM users WHERE id = " + req.query.id)
+  db.query("SELECT * FROM users WHERE id = $1", [req.query.id])
     .then((rows) => res.json(rows));
 });
 
