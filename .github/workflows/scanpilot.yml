@@ -1,0 +1,80 @@
+# Runs a ScanPilot scan on every push. Needs two repo secrets:
+#   SCANPILOT_URL      the API URL (terraform output api_url)
+#   SCANPILOT_API_KEY  this customer's API key
+# The code goes straight to S3 through a pre-signed link; GitHub never gets AWS credentials.
+name: ScanPilot security scan
+
+on:
+  push:
+  workflow_dispatch:
+
+# One scan at a time: a second push waits for the running scan instead of overlapping it
+concurrency:
+  group: scanpilot
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SCANPILOT_URL: ${{ secrets.SCANPILOT_URL }}
+      SCANPILOT_API_KEY: ${{ secrets.SCANPILOT_API_KEY }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip the code
+        run: zip -qr code.zip . -x '.git/*' 'node_modules/*'
+
+      - name: Create the job and upload the code
+        run: |
+          job=$(curl -sSf -X POST "$SCANPILOT_URL/jobs" \
+            -H "x-api-key: $SCANPILOT_API_KEY" -H "Content-Type: application/json" \
+            -d '{"mode": "full"}')
+          echo "JOB_ID=$(echo "$job" | jq -r .job_id)" >> "$GITHUB_ENV"
+          curl -sSf -X PUT --upload-file code.zip "$(echo "$job" | jq -r .upload_url)"
+          echo "Job $(echo "$job" | jq -r .job_id) created, code uploaded"
+
+      - name: Wait for the pipeline
+        run: |
+          last=""
+          for i in $(seq 1 120); do
+            curl -sSf "$SCANPILOT_URL/jobs/$JOB_ID" -H "x-api-key: $SCANPILOT_API_KEY" > status.json
+            state=$(jq -r .status status.json)
+            if [ "$state" != "$last" ]; then echo "$(date +%T)  $state"; last=$state; fi
+            case "$state" in DONE|PARTIAL|FAILED) break ;; esac
+            sleep 3
+          done
+          echo "STATE=$state" >> "$GITHUB_ENV"
+
+      - name: Write the summary and download the report
+        run: |
+          if [ "$STATE" = "FAILED" ]; then
+            echo "## ScanPilot: the scan failed at $(jq -r .failed_step status.json)" >> "$GITHUB_STEP_SUMMARY"
+            echo "Error: \`$(jq -r .error_name status.json)\`. Job \`$JOB_ID\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          curl -sSf -o scanpilot-report.html "$(jq -r .report_url status.json)"
+          jq -r --arg state "$STATE" '.report_summary as $r |
+            "## ScanPilot: \($r.real) issues to fix (\($r.high) high)",
+            "\($r.filtered) false positives filtered out · \($r.confirmed) confirmed by pentest · status \($state)",
+            "",
+            "**Top issues**",
+            ($r.top[] | "- \(.)"),
+            "",
+            "The full report is attached to this run as **scanpilot-report**."' status.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scanpilot-report
+          path: scanpilot-report.html
+          if-no-files-found: ignore
+
+      - name: Fail on high severity issues
+        run: |
+          if [ "$STATE" = "FAILED" ]; then echo "The scan failed, see the summary"; exit 1; fi
+          high=$(jq -r .report_summary.high status.json)
+          if [ "$high" -gt 0 ]; then echo "$high high severity issues to fix"; exit 1; fi
+          echo "No high severity issues"

@@ -1,0 +1,11 @@
+{
+  "name": "scanpilot-demo-app",
+  "version": "1.0.0",
+  "description": "Deliberately insecure app used to demo ScanPilot. Never deploy it.",
+  "private": true,
+  "main": "app.js",
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
+}
